@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Local Image Viewer
+Comment=Browse folders of images and videos
+Exec=image-viewer-rust %f
+Icon=image-viewer-rust
+Terminal=false
+Categories=Graphics;Viewer;
+MimeType=inode/directory;
+StartupWMClass=image-viewer-rust

@@ -1,0 +1,38 @@
+[package]
+name = "image-viewer-rust"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Fast local image and video gallery"
+repository = "https://github.com/bluemultipass/image-viewer-rust"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard", "system_fonts"] }
+# Only here to switch on winit's defaults (window borders on GNOME Wayland).
+winit = "0.30.13"
+libloading = "0.9"
+libc = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "gif", "bmp", "ico", "tiff", "jpeg", "webp"] }
+libwebp-sys = "0.14"
+mozjpeg = "0.10"
+avif-decode = "3"
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "raster-images"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[package.metadata.deb]
+name = "image-viewer-rust"
+maintainer = "bluemultipass <bluemultipass@users.noreply.github.com>"
+section = "graphics"
+# libmpv1 is Ubuntu 22.04, libmpv2 is Ubuntu 24.04. Either one works.
+depends = "libc6 (>= 2.35), libmpv1 | libmpv2, libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0, libwayland-egl1, dbus-bin | dbus"
+assets = [
+  ["target/release/image-viewer-rust", "usr/bin/", "755"],
+  ["assets/image-viewer-rust.desktop", "usr/share/applications/", "644"],
+  ["assets/icon.png", "usr/share/icons/hicolor/256x256/apps/image-viewer-rust.png", "644"],
+]
