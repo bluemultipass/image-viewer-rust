@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::UNIX_EPOCH;
 
-const CACHE_LIMIT: u64 = 2 << 30;
+const CACHE_LIMIT: u64 = 1 << 30;
 
 pub struct Done {
     pub generation: u64,
@@ -62,12 +62,14 @@ impl Thumbs {
         let (tx, done) = channel();
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(repaint);
         let cores = thread::available_parallelism().map_or(2, |n| n.get());
-        for _ in 0..cores.max(2) {
+        for n in 0..cores.max(2) {
             let (s, t, r) = (shared.clone(), tx.clone(), repaint.clone());
-            thread::spawn(move || worker(&s, &t, &*r, false));
+            // Only half of them do background work, to leave room for other programs.
+            let background = n < (cores / 2).max(1);
+            thread::spawn(move || worker(&s, &t, &*r, false, background));
         }
         let (s, r) = (shared.clone(), repaint);
-        thread::spawn(move || worker(&s, &tx, &*r, true));
+        thread::spawn(move || worker(&s, &tx, &*r, true, true));
         thread::spawn(move || prune(&cache, CACHE_LIMIT));
         Self { shared, done }
     }
@@ -106,7 +108,7 @@ impl Thumbs {
     }
 }
 
-fn next_job(shared: &Shared, videos: bool) -> Job {
+fn next_job(shared: &Shared, videos: bool, background: bool) -> Job {
     let mut s = shared.state.lock().unwrap();
     loop {
         let mine = |i: &usize| (s.entries[*i].kind == Kind::Video) == videos;
@@ -114,6 +116,8 @@ fn next_job(shared: &Shared, videos: bool) -> Job {
         let warm = urgent.is_none();
         let index = if urgent.is_some() {
             urgent
+        } else if !background {
+            None
         } else if videos {
             s.warm_videos.pop_front()
         } else {
@@ -130,12 +134,18 @@ fn next_job(shared: &Shared, videos: bool) -> Job {
     }
 }
 
-fn worker(shared: &Shared, tx: &Sender<Done>, repaint: &(dyn Fn() + Send + Sync), videos: bool) {
-    // Lets the window and video playback go first, so using every core doesn't cause stutter.
+fn worker(
+    shared: &Shared,
+    tx: &Sender<Done>,
+    repaint: &(dyn Fn() + Send + Sync),
+    videos: bool,
+    background: bool,
+) {
+    // Lets the window and video playback go first, so thumbnails don't cause stutter.
     // SAFETY: a plain system call. On Linux, 0 means only the calling thread.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
     loop {
-        let job = next_job(shared, videos);
+        let job = next_job(shared, videos, background);
         // A damaged file must not take the worker down with it.
         let pixels = std::panic::catch_unwind(|| {
             thumbnail(&shared.cache, &job.entry, job.size, job.warm)

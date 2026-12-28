@@ -31,9 +31,10 @@ BMP, TIFF, ICO, SVG and MP4.
 ## Why it is fast
 
 - Only the cards on screen are drawn.
-- Thumbnails are made on every CPU core, starting with what is on screen. The rest of the folder
-  is prepared in the background.
-- Thumbnails are saved in `~/.cache/image-viewer-rust`, up to 2 GB. It is safe to delete.
+- Thumbnails for what is on screen are made first, on every CPU core. The rest of the folder is
+  prepared in the background at low priority, on about half the cores.
+- Thumbnails are saved in `~/.cache/image-viewer-rust`, limited to 1 GB. The oldest are
+  removed when the app starts. It is safe to delete.
 - Memory use stays level, because thumbnails far from the screen are dropped.
 
 Image decoders are compiled in, so nothing depends on the system's image libraries. Video uses
@@ -53,4 +54,5 @@ cargo test
 cargo install cargo-deb && cargo deb   # needs Ubuntu 22.04 to make a package for both versions
 ```
 
-Pushing a tag such as `v0.1.0` publishes a release with the `.deb` attached.
+To publish a version, create a release on GitHub with a new tag such as `v0.1.0`. The `.deb` is
+attached to it once the build and install tests pass.

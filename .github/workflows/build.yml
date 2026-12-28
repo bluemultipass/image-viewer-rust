@@ -49,6 +49,10 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: deb
-      - run: gh release create "$GITHUB_REF_NAME" ./*.deb --repo "$GITHUB_REPOSITORY" --generate-notes
+      # The release already exists when it was created on the website.
+      - run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" ./*.deb --repo "$GITHUB_REPOSITORY" --clobber
         env:
           GH_TOKEN: ${{ github.token }}
