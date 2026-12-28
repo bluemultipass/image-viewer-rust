@@ -7,11 +7,32 @@ mod viewer;
 
 use eframe::egui;
 
+const HELP: &str = "\
+Usage: image-viewer-rust [--cache] [FOLDER]
+
+  --cache     Save thumbnails in ~/.cache/image-viewer-rust (up to 1 GB)
+  --version   Show the version
+  --help      Show this help";
+
 fn main() -> eframe::Result {
-    let arg = std::env::args_os().nth(1);
-    if arg.as_ref().is_some_and(|a| a == "--version") {
-        println!("image-viewer-rust {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+    let (mut folder, mut cache) = (None, false);
+    for arg in std::env::args_os().skip(1) {
+        match arg.to_str() {
+            Some("--cache") => cache = true,
+            Some("--version") => {
+                println!("image-viewer-rust {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            Some("--help" | "-h") => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            Some(a) if a.starts_with('-') => {
+                eprintln!("Unknown option: {a}\n\n{HELP}");
+                std::process::exit(2);
+            }
+            _ => folder = Some(arg.into()),
+        }
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"));
     let options = eframe::NativeOptions {
@@ -26,6 +47,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Local Image Viewer",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, arg.map(Into::into))))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, folder, cache)))),
     )
 }

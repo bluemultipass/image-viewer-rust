@@ -135,17 +135,19 @@ pub struct App {
     viewer: Option<Viewer>,
     muted: bool,
     volume: f32,
+    /// The result of the last press of Clear cache.
+    cleared: Option<(Instant, String)>,
     gl: Option<Arc<glow::Context>>,
     get_proc: Option<GetProc>,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, arg: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, arg: Option<PathBuf>, cache: bool) -> Self {
         style(&cc.egui_ctx);
         let paths = Paths::new();
         let ctx = cc.egui_ctx.clone();
         let mut app = Self {
-            thumbs: Thumbs::new(paths.cache.clone(), move || ctx.request_repaint()),
+            thumbs: Thumbs::new(cache.then(|| paths.cache.clone()), move || ctx.request_repaint()),
             paths,
             input: String::new(),
             recursive: false,
@@ -163,6 +165,7 @@ impl App {
             viewer: None,
             muted: true,
             volume: 100.0,
+            cleared: None,
             gl: cc.gl.clone(),
             get_proc: cc.get_proc_address.clone(),
         };
@@ -269,6 +272,13 @@ impl App {
         let head = |ui: &mut egui::Ui, t: &str, size: f32| {
             ui.add(egui::Label::new(RichText::new(t).font(bold(size)).color(Color32::BLACK)));
         };
+        if self.thumbs.has_cache() {
+            egui::Panel::bottom("cache")
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().inner_margin(egui::Margin { top: 12, ..Default::default() }))
+                .show(ui, |ui| self.cache_button(ui));
+        }
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if self.folder.path.as_os_str().is_empty() {
                 return;
@@ -301,6 +311,31 @@ impl App {
         });
         if let Some(p) = go {
             self.open(ui.ctx(), &p);
+        }
+    }
+
+    fn cache_button(&mut self, ui: &mut egui::Ui) {
+        const SHOWN: Duration = Duration::from_secs(4);
+        if let Some((at, text)) = &self.cleared {
+            if at.elapsed() < SHOWN {
+                ui.add(egui::Label::new(RichText::new(text).size(13.0).color(GRAY_700)).wrap());
+                ui.ctx().request_repaint_after(SHOWN - at.elapsed());
+            } else {
+                self.cleared = None;
+            }
+        }
+        let clicked = ui
+            .vertical_centered_justified(|ui| button(ui, "Clear cache", GRAY_300, GRAY_800))
+            .inner
+            .on_hover_text("Delete all saved thumbnails. Your files are not touched.")
+            .clicked();
+        if clicked {
+            let text = match self.thumbs.clear_cache() {
+                Ok(()) => "Cache cleared".to_owned(),
+                Err(e) => format!("Could not clear the cache: {e}"),
+            };
+            self.cleared = Some((Instant::now(), text));
+            ui.ctx().request_repaint();
         }
     }
 

@@ -31,11 +31,21 @@ BMP, TIFF, ICO, SVG and MP4.
 ## Why it is fast
 
 - Only the cards on screen are drawn.
-- Thumbnails for what is on screen are made first, on every CPU core. The rest of the folder is
-  prepared in the background at low priority, on about half the cores.
-- Thumbnails are saved in `~/.cache/image-viewer-rust`, limited to 1 GB. The oldest are
-  removed when the app starts. It is safe to delete.
+- Thumbnails are made as they come into view, on every CPU core.
 - Memory use stays level, because thumbnails far from the screen are dropped.
+
+## Optional thumbnail cache
+
+Nothing is saved to disk by default. For very large images or slow drives, start the app with
+`image-viewer-rust --cache`. It then:
+
+- saves thumbnails in `~/.cache/image-viewer-rust`, so folders open faster the next time
+- prepares the rest of the folder in the background, on about half the CPU cores
+- shows a **Clear cache** button at the bottom of the sidebar
+
+The cache is limited to 1 GB. The oldest thumbnails are removed when the app starts with `--cache`.
+
+## Libraries
 
 Image decoders are compiled in, so nothing depends on the system's image libraries. Video uses
 `libmpv`, which the package installs. Without it, images still work.

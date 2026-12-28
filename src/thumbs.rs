@@ -1,5 +1,5 @@
-//! Thumbnails: a worker pool that always does what is on screen first, then fills the disk
-//! cache for the rest of the folder in the background.
+//! Thumbnails: a worker pool that makes what is on screen. With the optional disk cache, it also
+//! prepares the rest of the folder in the background.
 
 use crate::decode::{self, Pixels};
 use crate::scan::{Entry, Kind};
@@ -39,7 +39,8 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
-    cache: PathBuf,
+    /// None when the cache is off.
+    cache: Option<PathBuf>,
 }
 
 pub struct Thumbs {
@@ -56,7 +57,7 @@ struct Job {
 }
 
 impl Thumbs {
-    pub fn new(cache: PathBuf, repaint: impl Fn() + Send + Sync + 'static) -> Self {
+    pub fn new(cache: Option<PathBuf>, repaint: impl Fn() + Send + Sync + 'static) -> Self {
         let shared =
             Arc::new(Shared { state: Mutex::default(), wake: Condvar::new(), cache: cache.clone() });
         let (tx, done) = channel();
@@ -70,13 +71,17 @@ impl Thumbs {
         }
         let (s, r) = (shared.clone(), repaint);
         thread::spawn(move || worker(&s, &tx, &*r, true, true));
-        thread::spawn(move || prune(&cache, CACHE_LIMIT));
+        if let Some(cache) = cache {
+            thread::spawn(move || prune(&cache, CACHE_LIMIT));
+        }
         Self { shared, done }
     }
 
     pub fn set_folder(&self, generation: u64, entries: Arc<Vec<Entry>>, size: u32) {
         let mut s = self.shared.state.lock().unwrap();
-        let (videos, images) = (0..entries.len()).partition(|&i| entries[i].kind == Kind::Video);
+        // Without a cache there is nowhere to keep thumbnails that aren't needed yet.
+        let warm = if self.shared.cache.is_some() { entries.len() } else { 0 };
+        let (videos, images) = (0..warm).partition(|&i| entries[i].kind == Kind::Video);
         *s = State {
             generation,
             size,
@@ -95,6 +100,30 @@ impl Thumbs {
             s.wanted = wanted;
             self.shared.wake.notify_all();
         }
+    }
+
+    pub fn has_cache(&self) -> bool {
+        self.shared.cache.is_some()
+    }
+
+    /// Deletes every saved thumbnail. Background work stops too, so that it doesn't fill the
+    /// cache straight back up. It starts again when a folder is next loaded.
+    pub fn clear_cache(&self) -> std::io::Result<()> {
+        let Some(cache) = &self.shared.cache else { return Ok(()) };
+        {
+            let mut s = self.shared.state.lock().unwrap();
+            s.warm_images.clear();
+            s.warm_videos.clear();
+        }
+        // A worker may be saving a thumbnail at this moment, so try more than once.
+        let mut result = Ok(());
+        for _ in 0..3 {
+            result = match fs::remove_dir_all(cache) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => return Ok(()),
+            };
+        }
+        result
     }
 
     pub fn finished(&self) -> Option<Done> {
@@ -148,7 +177,7 @@ fn worker(
         let job = next_job(shared, videos, background);
         // A damaged file must not take the worker down with it.
         let pixels = std::panic::catch_unwind(|| {
-            thumbnail(&shared.cache, &job.entry, job.size, job.warm)
+            thumbnail(shared.cache.as_deref(), &job.entry, job.size, job.warm)
         })
         .ok()
         .flatten();
@@ -160,20 +189,24 @@ fn worker(
 }
 
 /// When only warming the cache, an existing entry is left alone and None is returned.
-fn thumbnail(cache: &Path, e: &Entry, size: u32, warm: bool) -> Option<Pixels> {
-    let file = cache.join(cache_name(&e.path, size)?);
-    if warm {
-        if file.exists() {
-            return None;
+fn thumbnail(cache: Option<&Path>, e: &Entry, size: u32, warm: bool) -> Option<Pixels> {
+    let file = cache.and_then(|c| Some(c.join(cache_name(&e.path, size)?)));
+    if let Some(file) = &file {
+        if warm {
+            if file.exists() {
+                return None;
+            }
+        } else if let Ok(p) = decode::load(file, size) {
+            return Some(p);
         }
-    } else if let Ok(p) = decode::load(&file, size) {
-        return Some(p);
     }
     let px = match e.kind {
         Kind::Video => video::still(&e.path, size)?,
         _ => decode::load(&e.path, size).ok()?,
     };
-    if let Some(data) = decode::encode_webp(&px) {
+    if let Some(file) = file
+        && let Some(data) = decode::encode_webp(&px)
+    {
         // Written under another name first, so a half-written file is never read.
         let tmp = file.with_extension(format!("{:?}.tmp", thread::current().id()));
         let _ = fs::create_dir_all(file.parent()?);
@@ -251,7 +284,7 @@ mod tests {
         fs::write(d.join("30.jpg"), b"not an image").unwrap();
         let entries = Arc::new(crate::scan::scan(&d, false).unwrap().entries);
         assert_eq!(entries.len(), 31);
-        let t = Thumbs::new(cache.clone(), || {});
+        let t = Thumbs::new(Some(cache.clone()), || {});
         t.set_folder(1, entries, 256);
         t.want(vec![30, 25]);
         let start = Instant::now();
@@ -275,6 +308,24 @@ mod tests {
         assert!(got[1].pixels.is_none());
         prune(&cache, 1);
         assert_eq!(count(), 0);
+
+        t.set_folder(2, crate::scan::scan(&d, false).unwrap().entries.into(), 256);
+        t.clear_cache().unwrap();
+        assert!(!cache.exists() || count() <= 8);
+
+        // Off: thumbnails still arrive, and nothing is saved.
+        fs::remove_dir_all(&cache).ok();
+        let off = Thumbs::new(None, || {});
+        off.set_folder(1, crate::scan::scan(&d, false).unwrap().entries.into(), 256);
+        off.want(vec![3]);
+        let px = loop {
+            if let Some(r) = off.finished() {
+                break r.pixels;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(px.unwrap().width, 256);
+        assert!(off.shared.state.lock().unwrap().warm_images.is_empty());
         fs::remove_dir_all(&d).unwrap();
     }
 }
