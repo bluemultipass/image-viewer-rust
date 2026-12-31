@@ -1,5 +1,7 @@
 mod app;
 mod decode;
+mod helper;
+mod mp4;
 mod scan;
 mod thumbs;
 mod video;
@@ -19,6 +21,10 @@ fn main() -> eframe::Result {
     for arg in std::env::args_os().skip(1) {
         match arg.to_str() {
             Some("--cache") => cache = true,
+            Some(helper::FLAG) => {
+                let _ = helper::run();
+                return Ok(());
+            }
             Some("--version") => {
                 println!("image-viewer-rust {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());

@@ -2,8 +2,8 @@
 //! working. The parts of the API used here are the same in libmpv 1 and 2.
 
 use crate::decode::{Pixels, fit};
+use crate::mp4;
 use libloading::Library;
-use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -141,6 +141,8 @@ impl Mpv {
                 (c"terminal", c"no"),
                 (c"input-default-bindings", c"no"),
                 (c"keep-open", c"yes"),
+                // Shrinks to fit, but never enlarges.
+                (c"video-unscaled", c"downscale-big"),
             ];
             for (k, v) in common.iter().chain(options) {
                 (api.set_option_string)(h, k.as_ptr(), v.as_ptr());
@@ -225,75 +227,130 @@ impl Drop for Mpv {
     }
 }
 
-/// One frame from a little way into the video, for the gallery.
-pub fn still(path: &Path, max: u32) -> Option<Pixels> {
-    // Starting mpv takes longer than reading a frame, so each thread keeps one.
-    thread_local!(static GRABBER: RefCell<Option<Mpv>> = const { RefCell::new(None) });
-    GRABBER.with_borrow_mut(|slot| {
-        if slot.is_none() {
-            let mut m = Mpv::new(&[
-                (c"pause", c"yes"),
-                (c"start", c"10%"),
-                (c"aid", c"no"),
-                (c"sid", c"no"),
-                (c"hwdec", c"no"),
-                (c"hr-seek", c"no"),
-                (c"vd-lavc-threads", c"1"),
-            ])
-            .ok()?;
-            m.create_render(&mut [param(P_API_TYPE, c"sw".as_ptr()), END]).ok()?;
-            *slot = Some(m);
-        }
-        let out = grab(slot.as_ref()?, path, max);
-        if out.is_none() {
-            // Start clean after a damaged file.
-            *slot = None;
-        }
-        out
-    })
-}
+/// Takes still frames, one video after another.
+pub struct Grabber(Mpv);
 
-fn grab(m: &Mpv, path: &Path, max: u32) -> Option<Pixels> {
-    while m.event(0.0).0 != EVENT_NONE {}
-    if !m.open(path) {
-        return None;
+impl Grabber {
+    pub fn new() -> Result<Self, String> {
+        let mut m = Mpv::new(&[
+            (c"pause", c"yes"),
+            (c"start", c"10%"),
+            (c"aid", c"no"),
+            (c"sid", c"no"),
+            (c"hwdec", c"no"),
+            (c"hr-seek", c"no"),
+            (c"cache", c"no"),
+            // mpv's software drawing can't turn a picture, and stops the whole process if asked to.
+            (c"video-rotate", c"no"),
+            (c"vd-lavc-threads", c"1"),
+            (c"vd-lavc-skiploopfilter", c"all"),
+        ])?;
+        m.create_render(&mut [param(P_API_TYPE, c"sw".as_ptr()), END])?;
+        Ok(Self(m))
     }
-    let end = Instant::now() + Duration::from_secs(10);
-    let mut started = false;
-    loop {
-        if Instant::now() > end {
+
+    /// One frame from a little way into the video.
+    pub fn still(&self, path: &Path, max: u32) -> Option<Pixels> {
+        while self.0.event(0.0).0 != EVENT_NONE {}
+        if !self.0.open(path) {
             return None;
         }
-        match m.event(0.01) {
-            (EVENT_PLAYBACK_RESTART, _) => started = true,
-            (EVENT_END_FILE, 1) | (EVENT_SHUTDOWN, _) => return None,
-            _ => {}
+        let p = self.wait(max, Duration::from_secs(8))?;
+        let p = self.avoid_blank(p, max);
+        let turn = mp4::rotation(path);
+        if turn == 0 {
+            return Some(p);
         }
-        if m.frame_ready() && started {
-            break;
+        let i = image::RgbaImage::from_raw(p.width as u32, p.height as u32, p.rgba)?;
+        Some(match turn {
+            90 => image::imageops::rotate90(&i).into(),
+            180 => image::imageops::rotate180(&i).into(),
+            _ => image::imageops::rotate270(&i).into(),
+        })
+    }
+
+    /// Many videos fade in from black, so looks further in when there is nothing to see.
+    fn avoid_blank(&self, first: Pixels, max: u32) -> Pixels {
+        for how in [c"absolute-percent+keyframes", c"absolute-percent+exact"] {
+            if !is_blank(&first) {
+                break;
+            }
+            while self.0.event(0.0).0 != EVENT_NONE {}
+            if !self.0.command(&[c"seek", c"40", how]) {
+                break;
+            }
+            if let Some(p) = self.wait(max, Duration::from_secs(3))
+                && !is_blank(&p)
+            {
+                return p;
+            }
         }
+        first
     }
-    let (w, h) = (m.number(c"dwidth")? as u32, m.number(c"dheight")? as u32);
-    if w == 0 || h == 0 {
-        return None;
+
+    fn wait(&self, max: u32, limit: Duration) -> Option<Pixels> {
+        let m = &self.0;
+        let end = Instant::now() + limit;
+        let (mut started, mut drawn) = (false, None);
+        while Instant::now() < end {
+            match m.event(0.002) {
+                (EVENT_PLAYBACK_RESTART, _) => started = true,
+                (EVENT_END_FILE, 1) | (EVENT_SHUTDOWN, _) => return None,
+                _ => {}
+            }
+            // mpv stops until its frame is drawn, and gives up after 0.2 s. Asking it anything
+            // else first, even the video's size, would wait for that.
+            if m.frame_ready() {
+                drawn = self.draw(max);
+            }
+            if started && let Some(square) = drawn.take() {
+                return self.crop(square, max);
+            }
+        }
+        None
     }
-    let (w, h) = fit(w, h, max);
-    let size = [w as c_int, h as c_int];
-    let stride = w as usize * 4;
-    let mut rgba = vec![0u8; stride * h as usize];
-    let mut params = [
-        param(P_SW_SIZE, size.as_ptr()),
-        param(P_SW_FORMAT, c"rgb0".as_ptr()),
-        param(P_SW_STRIDE, &stride),
-        param(P_SW_POINTER, rgba.as_mut_ptr()),
-        END,
-    ];
-    // SAFETY: the buffer holds h rows of `stride` bytes.
-    if unsafe { (m.api.render_context_render)(m.render, params.as_mut_ptr()) } < 0 {
-        return None;
+
+    /// Draws the frame in the middle of a square.
+    fn draw(&self, max: u32) -> Option<Vec<u8>> {
+        let size = [max as c_int; 2];
+        let stride = max as usize * 4;
+        let mut rgba = vec![0u8; stride * max as usize];
+        let block: c_int = 0;
+        let mut params = [
+            param(P_BLOCK_FOR_TARGET_TIME, &block),
+            param(P_SW_SIZE, size.as_ptr()),
+            param(P_SW_FORMAT, c"rgb0".as_ptr()),
+            param(P_SW_STRIDE, &stride),
+            param(P_SW_POINTER, rgba.as_mut_ptr()),
+            END,
+        ];
+        // SAFETY: the buffer holds `max` rows of `stride` bytes.
+        let r = unsafe { (self.0.api.render_context_render)(self.0.render, params.as_mut_ptr()) };
+        (r >= 0).then_some(rgba)
     }
-    rgba.chunks_exact_mut(4).for_each(|p| p[3] = 255);
-    Some(Pixels { width: w as usize, height: h as usize, rgba })
+
+    /// Cuts off the bars around the picture.
+    fn crop(&self, square: Vec<u8>, max: u32) -> Option<Pixels> {
+        let (w, h) = (self.0.number(c"dwidth")? as u32, self.0.number(c"dheight")? as u32);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let (w, h) = fit(w, h, max);
+        let mut img = image::RgbaImage::from_raw(max, max, square)?;
+        let mut img = image::imageops::crop(&mut img, (max - w) / 2, (max - h) / 2, w, h).to_image();
+        img.pixels_mut().for_each(|p| p[3] = 255);
+        Some(img.into())
+    }
+}
+
+/// True when nearly every pixel has about the same brightness, such as a black frame.
+fn is_blank(p: &Pixels) -> bool {
+    let mut count = [0usize; 256];
+    for c in p.rgba.chunks_exact(4) {
+        count[(c[0] as usize + 2 * c[1] as usize + c[2] as usize) / 4] += 1;
+    }
+    let total = p.width * p.height;
+    count.windows(16).any(|w| w.iter().sum::<usize>() * 100 >= total * 99)
 }
 
 pub type GetProc = std::sync::Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
@@ -322,6 +379,7 @@ impl Player {
         path: &Path,
         muted: bool,
         volume: f32,
+        simple: bool,
         get_proc_address: &GetProc,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
@@ -329,6 +387,9 @@ impl Player {
             (c"loop-file", c"inf"),
             // Decodes on the graphics card when it can, and falls back to the CPU.
             (c"hwdec", c"auto-copy-safe"),
+            // With the software graphics in Ubuntu 24.04, mpv's normal drawing often leaves the
+            // picture black, in mpv itself too. The simple kind works, and is quicker there.
+            (c"gpu-dumb-mode", if simple { c"yes" } else { c"auto" }),
         ])?;
         let init = GlInit {
             get_proc_address: get_proc,
@@ -370,6 +431,7 @@ impl Player {
         self.m.frame_ready()
     }
 
+    /// Draw a new frame before asking anything else of the player, which would wait for it.
     pub fn draw(&self, fbo: u32, w: i32, h: i32) {
         let target = GlFbo { fbo: fbo as c_int, w, h, internal_format: 0 };
         let (flip, block): (c_int, c_int) = (0, 0);
@@ -381,11 +443,6 @@ impl Player {
         ];
         // SAFETY: the caller has the right context current, and the pointers are live.
         unsafe { (self.m.api.render_context_render)(self.m.render, params.as_mut_ptr()) };
-    }
-
-    pub fn size(&self) -> Option<(f32, f32)> {
-        Some((self.m.number(c"dwidth")? as f32, self.m.number(c"dheight")? as f32))
-            .filter(|s| s.0 > 0.0 && s.1 > 0.0)
     }
 
     pub fn position(&self) -> f64 {
@@ -414,5 +471,36 @@ impl Player {
 
     pub fn set_volume(&self, v: f32) {
         self.m.set(c"volume", &format!("{v:.0}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_frames_are_noticed() {
+        let mut p = Pixels { width: 100, height: 100, rgba: vec![8; 40_000] };
+        assert!(is_blank(&p));
+        p.rgba[..4_000].fill(200);
+        assert!(!is_blank(&p));
+    }
+
+    /// Prints the time and size for each video in $VIDS.
+    #[test]
+    #[ignore]
+    fn probe() {
+        let g = Grabber::new().unwrap();
+        let mut v: Vec<_> = std::fs::read_dir(std::env::var("VIDS").unwrap())
+            .unwrap()
+            .flatten()
+            .map(|f| f.path())
+            .collect();
+        v.sort();
+        for p in v {
+            let t = Instant::now();
+            let s = g.still(&p, 256).map(|s| (s.width, s.height, is_blank(&s)));
+            println!("{:?} {} ms {s:?}", p.file_name().unwrap(), t.elapsed().as_millis());
+        }
     }
 }

@@ -48,7 +48,8 @@ The cache is limited to 1 GB. The oldest thumbnails are removed when the app sta
 ## Libraries
 
 Image decoders are compiled in, so nothing depends on the system's image libraries. Video uses
-`libmpv`, which the package installs. Without it, images still work.
+`libmpv`, which the package installs. Without it, images still work. Video stills are made in a
+separate process, so a damaged video can't close the app.
 
 ## Known limits
 

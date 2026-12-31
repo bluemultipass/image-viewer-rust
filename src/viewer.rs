@@ -206,9 +206,16 @@ impl Viewer {
         if entry.kind == Kind::Video {
             if self.video.is_none() && now - self.arrived >= 0.12 {
                 self.video = Some(match gl {
-                    Some((_, proc)) => {
+                    Some((gl, proc)) => {
                         let c = ctx.clone();
-                        Player::new(&entry.path, *muted, *volume, proc, move || c.request_repaint())
+                        Player::new(
+                            &entry.path,
+                            *muted,
+                            *volume,
+                            software_drawing(gl),
+                            proc,
+                            move || c.request_repaint(),
+                        )
                             .map(|player| Video { player, target: None })
                     }
                     None => Err("Video needs OpenGL".into()),
@@ -342,27 +349,30 @@ impl Viewer {
             if v.player.failed {
                 return message("This video can't be played");
             }
-            if let Some((w, h)) = v.player.size() {
-                let ppp = ui.ctx().pixels_per_point();
-                let room = screen.size() * ppp;
-                // Never enlarged, the same as in the original app.
-                let s = (room.x / w).min(room.y / h).min(1.0);
-                let size = (((w * s) as i32).max(1), ((h * s) as i32).max(1));
-                let resized = v.target.as_ref().is_none_or(|t| t.size != size);
-                if resized {
+            // The target fills the window, and mpv centres the picture in it.
+            let ppp = ui.ctx().pixels_per_point();
+            let room = screen.size() * ppp;
+            let size = ((room.x as i32).max(1), (room.y as i32).max(1));
+            let resized = v.target.as_ref().is_some_and(|t| t.size != size);
+            if fresh || resized {
+                if v.target.as_ref().is_none_or(|t| t.size != size) {
                     prepare(&mut v.target, frame, gl, size);
                 }
                 if let Some(t) = &v.target {
-                    if fresh || resized {
-                        v.player.draw(t.fbo.0.get(), size.0, size.1);
+                    // mpv expects these to be off, and egui turns on what it needs itself.
+                    // SAFETY: plain calls on the current context.
+                    unsafe {
+                        for state in [glow::BLEND, glow::SCISSOR_TEST, glow::CULL_FACE, glow::DEPTH_TEST]
+                        {
+                            gl.disable(state);
+                        }
                     }
-                    let r = Rect::from_center_size(
-                        screen.center(),
-                        vec2(size.0 as f32, size.1 as f32) / ppp,
-                    );
-                    p.image(t.id, r, FULL, Color32::WHITE);
-                    return;
+                    v.player.draw(t.fbo.0.get(), size.0, size.1);
                 }
+            }
+            if let Some(t) = &v.target {
+                p.image(t.id, screen, FULL, Color32::WHITE);
+                return;
             }
         }
         if let Some(t) = still {
@@ -372,6 +382,13 @@ impl Viewer {
         }
         play_badge(p, screen.center());
     }
+}
+
+/// True when there is no graphics card, and the CPU does the drawing.
+fn software_drawing(gl: &glow::Context) -> bool {
+    // SAFETY: a plain query on the current context.
+    let name = unsafe { gl.get_parameter_string(glow::RENDERER) }.to_lowercase();
+    ["llvmpipe", "softpipe", "swrast"].iter().any(|s| name.contains(s))
 }
 
 /// Allocates the bound texture.

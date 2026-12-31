@@ -2,8 +2,8 @@
 //! prepares the rest of the folder in the background.
 
 use crate::decode::{self, Pixels};
+use crate::helper::Helper;
 use crate::scan::{Entry, Kind};
-use crate::video;
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -69,8 +69,10 @@ impl Thumbs {
             let background = n < (cores / 2).max(1);
             thread::spawn(move || worker(&s, &t, &*r, false, background));
         }
-        let (s, r) = (shared.clone(), repaint);
-        thread::spawn(move || worker(&s, &tx, &*r, true, true));
+        for n in 0..cores.clamp(2, 4) {
+            let (s, t, r) = (shared.clone(), tx.clone(), repaint.clone());
+            thread::spawn(move || worker(&s, &t, &*r, true, n == 0));
+        }
         if let Some(cache) = cache {
             thread::spawn(move || prune(&cache, CACHE_LIMIT));
         }
@@ -173,12 +175,13 @@ fn worker(
     // Lets the window and video playback go first, so thumbnails don't cause stutter.
     // SAFETY: a plain system call. On Linux, 0 means only the calling thread.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+    let mut helper = Helper::default();
     loop {
         let job = next_job(shared, videos, background);
         // A damaged file must not take the worker down with it.
-        let pixels = std::panic::catch_unwind(|| {
-            thumbnail(shared.cache.as_deref(), &job.entry, job.size, job.warm)
-        })
+        let pixels = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            thumbnail(shared.cache.as_deref(), &mut helper, &job.entry, job.size, job.warm)
+        }))
         .ok()
         .flatten();
         if !job.warm {
@@ -189,7 +192,13 @@ fn worker(
 }
 
 /// When only warming the cache, an existing entry is left alone and None is returned.
-fn thumbnail(cache: Option<&Path>, e: &Entry, size: u32, warm: bool) -> Option<Pixels> {
+fn thumbnail(
+    cache: Option<&Path>,
+    helper: &mut Helper,
+    e: &Entry,
+    size: u32,
+    warm: bool,
+) -> Option<Pixels> {
     let file = cache.and_then(|c| Some(c.join(cache_name(&e.path, size)?)));
     if let Some(file) = &file {
         if warm {
@@ -201,7 +210,7 @@ fn thumbnail(cache: Option<&Path>, e: &Entry, size: u32, warm: bool) -> Option<P
         }
     }
     let px = match e.kind {
-        Kind::Video => video::still(&e.path, size)?,
+        Kind::Video => helper.still(&e.path, size)?,
         _ => decode::load(&e.path, size).ok()?,
     };
     if let Some(file) = file
